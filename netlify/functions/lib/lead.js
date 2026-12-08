@@ -1,76 +1,302 @@
 const axios = require('axios');
 
-const CATEGORIES = ['Custom Signage', 'Gates', 'Architectural Features', 'Shop Product', 'Site Visit (Callout)', 'Other'];
+// ---------------------------------------------------------------------------
+// Vocabulary agreed with Warehouse Boys (review notes 4, 5, 6, 7)
+// ---------------------------------------------------------------------------
+const CATEGORIES = {
+  gate: 'Gate',
+  'address-sign': 'Address sign',
+  'gas-cage': 'Gas cage',
+  'steel-covers': 'Steel covers',
+  other: 'Other',
+};
 const TIMELINES = ['ASAP', 'Within a month', '1-3 months', 'Just exploring'];
+const BUDGETS = ['Under R5 000', 'R5 000–R15 000', 'R15 000–R50 000', 'R50 000+', 'Not sure yet'];
 
-function leadStatus(timeline) {
-  if (timeline === 'ASAP' || timeline === 'Within a month') return 'hot';
-  if (timeline === '1-3 months') return 'warm';
-  return 'cold';
+const CONTACT_FIELDS = ['full_name', 'email', 'street_address', 'suburb', 'city', 'postal_code', 'province'];
+
+// These customers see sizes and prices on the sheet, so they're never asked for a budget.
+const PRICED_ON_SHEET = ['gate', 'gas-cage'];
+
+// Size and design matter most to the team's quote, so they come first. Everything is steel: material is never asked.
+function laneFields(f) {
+  if (f.category === 'address-sign') {
+    const backlit = f.sign_type === 'backlit';
+    const looseLetters = !backlit && String(f.sign_design) === '8';
+    return [
+      'sign_type', 'sign_design', 'sign_size', 'sign_text',
+      ...(backlit ? ['light_colour'] : []),
+      'colour',
+      ...(backlit || looseLetters ? [] : ['facebrick_wall']),
+      'installation',
+    ];
+  }
+  return [
+    ...(PRICED_ON_SHEET.includes(f.category) ? [] : ['project_details']),
+    'measurements',
+    ...(f.category === 'other' ? [] : ['design', 'colour']),
+    'timeline',
+    ...(PRICED_ON_SHEET.includes(f.category) ? [] : ['budget']),
+  ];
 }
 
-async function createClickUpTask(lead) {
-  const CLICKUP_TOKEN = process.env.CLICKUP_API_TOKEN;
-  const LIST_ID = process.env.CLICKUP_LIST_ID_WHATSAPP_LEADS;
+function laneFor(category) {
+  if (!category) return null;
+  return category === 'address-sign' ? 'A' : 'B';
+}
 
-  if (!CLICKUP_TOKEN || !LIST_ID) {
-    const err = new Error('Server misconfiguration: missing ClickUp token or list ID');
-    err.statusCode = 500;
-    throw err;
-  }
+function missing(fields, keys) {
+  return keys.filter((k) => fields[k] === undefined || fields[k] === null || fields[k] === '');
+}
 
-  const { customer_name, phone, category, project_details, location, timeline, budget, opt_in } = lead;
+function hasAddress(f) {
+  return Boolean(f.location_pin) || missing(f, ['street_address', 'suburb', 'city']).length === 0;
+}
 
-  if (!customer_name || !phone || !category) {
-    const err = new Error('Missing required fields: customer_name, phone, category');
-    err.statusCode = 400;
-    throw err;
-  }
+// Fields still to collect, in the order Warehouse Boys wants them asked.
+function outstandingFields(f) {
+  if (!f.category) return ['category'];
+  if (f.category === 'existing-order') return [];
+  const contact = missing(f, CONTACT_FIELDS).filter(
+    (k) => !(f.location_pin && ['street_address', 'suburb', 'city', 'postal_code', 'province'].includes(k))
+  );
+  const lane = missing(f, laneFields(f));
+  const end = f.opt_in === undefined || f.opt_in === null ? ['opt_in'] : [];
+  return [...contact, ...lane, ...end];
+}
 
-  const status = leadStatus(timeline);
+function isQualified(f) {
+  if (!f.category || f.category === 'existing-order') return false;
+  if (missing(f, ['full_name', 'email']).length || !hasAddress(f)) return false;
+  return missing(f, laneFields(f)).length === 0;
+}
 
-  const task = {
-    name: `WhatsApp Lead: ${customer_name} (${category})`,
-    description: `
-**Contact Information:**
-- **Name:** ${customer_name}
-- **WhatsApp:** ${phone}
+const WITHIN_3_MONTHS = ['ASAP', 'Within a month', '1-3 months'];
+const HIGH_BUDGET = ['R15 000–R50 000', 'R50 000+'];
 
-**Enquiry:**
-- **Category:** ${category}
-- **Details:** ${project_details || 'Not provided'}
-- **Location:** ${location || 'Not provided'}
-- **Timeline:** ${timeline || 'Not provided'}
-- **Budget:** ${budget || 'Not provided'}
-- **Opted in to promotions:** ${opt_in === true ? 'Yes' : opt_in === false ? 'No' : 'Not answered'}
+// Note 7. Thresholds are expected to be refined with Warehouse Boys during the pilot.
+function priority(conv) {
+  const f = conv.fields || {};
+  if (f.category === 'existing-order') return 'existing-order';
+  if (!isQualified(f)) return 'incomplete';
+  if (laneFor(f.category) === 'A') return 'quote-ready';
 
-**Lead status:** ${status.toUpperCase()}
-**Submitted:** ${new Date().toLocaleString()}
-    `.trim(),
-    tags: ['whatsapp-lead', status, category.toLowerCase().replace(/\s+/g, '-')],
-    custom_fields: [],
-  };
+  const { budget, timeline } = f;
+  const notSure = !budget || budget === 'Not sure yet'; // gates and gas cages aren't asked
+  const soon = WITHIN_3_MONTHS.includes(timeline);
+  const exploring = timeline === 'Just exploring';
 
-  try {
-    const response = await axios.post(
-      `https://api.clickup.com/api/v2/list/${LIST_ID}/task`,
-      task,
-      {
-        headers: {
-          Authorization: CLICKUP_TOKEN,
-          'Content-Type': 'application/json',
-        },
-        timeout: 10000,
-      }
+  if ((HIGH_BUDGET.includes(budget) || (notSure && f.category === 'gate')) && soon) return 'hot';
+  if (budget === 'R5 000–R15 000' || (HIGH_BUDGET.includes(budget) && exploring)) return 'warm';
+  if (budget === 'Under R5 000' || (notSure && exploring)) return 'cold';
+  // Combinations the notes don't cover (e.g. "not sure" for a non-gate needed soon): treat as warm.
+  return 'warm';
+}
+
+const ACTION = {
+  hot: 'Contact the same day',
+  'quote-ready': 'Send quote within 2 working hours',
+  warm: 'Contact within 2 working days',
+  cold: 'Nurture (only if opted in)',
+  incomplete: 'Customer stopped before finishing - follow up',
+  'existing-order': 'Existing order/quote - team to reply',
+};
+
+function tagsFor(conv) {
+  const f = conv.fields || {};
+  const tags = ['whatsapp-lead', priority(conv)];
+  if (f.category && f.category !== 'existing-order') tags.push(f.category);
+  if (conv.handover) tags.push('handover');
+  if (f.follow_up_date) tags.push('follow-up');
+  if (f.opt_in === true) tags.push('opted-in');
+  return [...new Set(tags)];
+}
+
+function show(v) {
+  if (v === true) return 'Yes';
+  if (v === false) return 'No';
+  return v === undefined || v === null || v === '' ? '-' : String(v);
+}
+
+function taskName(conv) {
+  const f = conv.fields || {};
+  const who = f.full_name || conv.profileName || `+${conv.phone}`;
+  const what = f.category === 'existing-order' ? 'Existing order/quote' : CATEGORIES[f.category] || 'New enquiry';
+  return `WhatsApp Lead: ${who} (${what})`;
+}
+
+function taskDescription(conv) {
+  const f = conv.fields || {};
+  const p = priority(conv);
+  const lines = [
+    `Lead status: ${p.toUpperCase()} - ${ACTION[p]}`,
+    conv.handover ? `HANDED TO TEAM: ${conv.handover.reason} - ${conv.handover.summary || ''}` : null,
+    '',
+    'CONTACT',
+    `Name: ${show(f.full_name || conv.profileName)}`,
+    `WhatsApp: +${conv.phone}`,
+    `Email: ${show(f.email)}`,
+    `Address: ${[f.street_address, f.suburb, f.city, f.postal_code, f.province].filter(Boolean).join(', ') || '-'}`,
+    f.location_pin ? `Location pin: ${f.location_pin}` : null,
+    '',
+    'ENQUIRY',
+    `Category: ${show(CATEGORIES[f.category] || f.category)}`,
+    `Lane: ${show(laneFor(f.category))}`,
+    `Last step reached: ${show(conv.lastStep)}`,
+  ];
+  if (laneFor(f.category) === 'A') {
+    lines.push(
+      `Sign type: ${show(f.sign_type)}`,
+      `Design #: ${show(f.sign_design)}`,
+      `Size: ${show(f.sign_size)}`,
+      `Sign text: ${show(f.sign_text)}`,
+      f.sign_type === 'backlit' ? `Light colour: ${show(f.light_colour)}` : null,
+      `Colour: ${show(f.colour)}`,
+      `Facebrick wall (backplate): ${show(f.facebrick_wall)}`,
+      `Installation wanted: ${show(f.installation)}`
     );
-
-    return { taskId: response.data.id, status };
-  } catch (err) {
-    const wrapped = new Error('Failed to create ClickUp task');
-    wrapped.statusCode = err.response?.status || 500;
-    wrapped.details = err.response?.data?.err || err.message;
-    throw wrapped;
+  } else if (f.category && f.category !== 'existing-order') {
+    lines.push(
+      `Size: ${show(f.measurements)}`,
+      `Design: ${show(f.design)}`,
+      `Colour: ${show(f.colour)}`,
+      'Material: Steel',
+      `Other details: ${show(f.project_details)}`,
+      `Timeline: ${show(f.timeline)}`,
+      PRICED_ON_SHEET.includes(f.category) && !f.budget ? null : `Budget: ${show(f.budget)}`
+    );
   }
+  lines.push(
+    `Photos/files received: ${(conv.media || []).length}`,
+    `Opted in to offers: ${show(f.opt_in)}`,
+    `Follow-up date requested: ${show(f.follow_up_date)}`,
+    `Notes: ${show(f.notes)}`
+  );
+  if (conv.referral) {
+    lines.push(
+      '',
+      'AD',
+      `Ad ID: ${show(conv.referral.source_id)}`,
+      `Headline: ${show(conv.referral.headline)}`,
+      `URL: ${show(conv.referral.source_url)}`
+    );
+  }
+  lines.push('', `First contact: ${conv.createdAt}`, `Last update: ${new Date().toISOString()}`);
+  return lines.filter((l) => l !== null).join('\n');
 }
 
-module.exports = { CATEGORIES, TIMELINES, leadStatus, createClickUpTask };
+function clickupHeaders() {
+  return { Authorization: process.env.CLICKUP_API_TOKEN, 'Content-Type': 'application/json' };
+}
+
+function dueDateMs(dateStr) {
+  if (!dateStr) return undefined;
+  const t = Date.parse(`${dateStr}T09:00:00+02:00`);
+  return Number.isNaN(t) ? undefined : t;
+}
+
+// Creates the ClickUp task on first sync, updates it afterwards. Mutates conv.clickup.
+async function upsertLeadTask(conv) {
+  if (process.env.DRY_RUN === '1' && process.env.DRY_RUN_CLICKUP !== '1') {
+    console.log('[DRY_RUN clickup]', taskName(conv), tagsFor(conv).join(','));
+    conv.clickup.taskId = conv.clickup.taskId || 'dry-run-task';
+    conv.clickup.tags = tagsFor(conv);
+    conv.clickup.dirty = false;
+    return conv.clickup.taskId;
+  }
+  const token = process.env.CLICKUP_API_TOKEN;
+  const listId = process.env.CLICKUP_LIST_ID_WHATSAPP_LEADS;
+  if (!token || !listId) throw new Error('Missing CLICKUP_API_TOKEN or CLICKUP_LIST_ID_WHATSAPP_LEADS');
+
+  const tags = tagsFor(conv);
+  const due = dueDateMs(conv.fields?.follow_up_date);
+  const base = { name: taskName(conv), description: taskDescription(conv), ...(due ? { due_date: due } : {}) };
+
+  if (!conv.clickup.taskId) {
+    const res = await axios.post(`https://api.clickup.com/api/v2/list/${listId}/task`, { ...base, tags }, {
+      headers: clickupHeaders(),
+      timeout: 10000,
+    });
+    conv.clickup.taskId = res.data.id;
+    conv.clickup.tags = tags;
+  } else {
+    await axios.put(`https://api.clickup.com/api/v2/task/${conv.clickup.taskId}`, base, {
+      headers: clickupHeaders(),
+      timeout: 10000,
+    });
+    const current = conv.clickup.tags || [];
+    for (const tag of tags.filter((t) => !current.includes(t))) {
+      await axios.post(`https://api.clickup.com/api/v2/task/${conv.clickup.taskId}/tag/${encodeURIComponent(tag)}`, {}, {
+        headers: clickupHeaders(),
+        timeout: 10000,
+      });
+    }
+    for (const tag of current.filter((t) => !tags.includes(t))) {
+      await axios.delete(`https://api.clickup.com/api/v2/task/${conv.clickup.taskId}/tag/${encodeURIComponent(tag)}`, {
+        headers: clickupHeaders(),
+        timeout: 10000,
+      });
+    }
+    conv.clickup.tags = tags;
+  }
+  conv.clickup.dirty = false;
+  conv.clickup.lastError = null;
+  return conv.clickup.taskId;
+}
+
+async function attachFileToTask(taskId, buffer, filename, mimeType) {
+  if (process.env.DRY_RUN === '1' && process.env.DRY_RUN_CLICKUP !== '1') {
+    console.log('[DRY_RUN clickup attach]', filename);
+    return;
+  }
+  const form = new FormData();
+  form.append('attachment', new Blob([buffer], { type: mimeType || 'application/octet-stream' }), filename);
+  const res = await fetch(`https://api.clickup.com/api/v2/task/${taskId}/attachment`, {
+    method: 'POST',
+    headers: { Authorization: process.env.CLICKUP_API_TOKEN },
+    body: form,
+  });
+  if (!res.ok) throw new Error(`ClickUp attachment failed: ${res.status} ${await res.text()}`);
+}
+
+async function addTaskComment(taskId, text) {
+  if (process.env.DRY_RUN === '1' && process.env.DRY_RUN_CLICKUP !== '1') {
+    console.log('[DRY_RUN clickup comment]', text.slice(0, 200));
+    return;
+  }
+  await axios.post(
+    `https://api.clickup.com/api/v2/task/${taskId}/comment`,
+    { comment_text: text.slice(0, 50000), notify_all: false },
+    { headers: clickupHeaders(), timeout: 10000 }
+  );
+}
+
+// Kept for the parked Meta Business Agent connector (create-lead.js).
+async function createClickUpTask(lead) {
+  const conv = {
+    phone: String(lead.phone || '').replace(/^\+/, ''),
+    createdAt: new Date().toISOString(),
+    profileName: lead.customer_name,
+    fields: { ...lead, full_name: lead.customer_name },
+    media: [],
+    clickup: { taskId: null, tags: [] },
+  };
+  const taskId = await upsertLeadTask(conv);
+  return { taskId, status: priority(conv) };
+}
+
+module.exports = {
+  CATEGORIES,
+  TIMELINES,
+  BUDGETS,
+  laneFor,
+  outstandingFields,
+  isQualified,
+  priority,
+  tagsFor,
+  taskDescription,
+  upsertLeadTask,
+  attachFileToTask,
+  addTaskComment,
+  createClickUpTask,
+};

@@ -5,6 +5,11 @@
   "dependencies": {
     "@netlify/blobs": "^11.1.0",
     "@netlify/functions": "^4.1.13",
-    "axios": "^1.11.0"
+    "axios": "^1.11.0",
+    "@anthropic-ai/sdk": "^1.17.0"
+  },
+  "scripts": {
+    "simulate": "node scripts/simulate.js",
+    "test": "node scripts/test-logic.js"
   }
 }
