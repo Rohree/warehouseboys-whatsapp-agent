@@ -1,4 +1,5 @@
 const axios = require('axios');
+const { alert } = require('./alert');
 
 // ---------------------------------------------------------------------------
 // Vocabulary agreed with Warehouse Boys (review notes 4, 5, 6, 7)
@@ -71,13 +72,19 @@ function isQualified(f) {
   return missing(f, laneFields(f)).length === 0;
 }
 
+// Existing clients, not leads: their handovers go to the admin list (feedback Dec 2026).
+const ADMIN_REASONS = ['existing_order', 'complaint', 'payment'];
+const isAdmin = (conv) =>
+  ADMIN_REASONS.includes(conv.handover?.reason) || conv.fields?.category === 'existing-order';
+
 const WITHIN_3_MONTHS = ['ASAP', 'Within a month', '1-3 months'];
 const HIGH_BUDGET = ['R15 000–R50 000', 'R50 000+'];
 
 // Note 7. Thresholds are expected to be refined with Warehouse Boys during the pilot.
 function priority(conv) {
   const f = conv.fields || {};
-  if (f.category === 'existing-order') return 'existing-order';
+  if (conv.handover?.reason === 'complaint') return 'complaint';
+  if (isAdmin(conv)) return 'existing-order';
   if (!isQualified(f)) return 'incomplete';
   if (laneFor(f.category) === 'A') return 'quote-ready';
 
@@ -99,12 +106,13 @@ const ACTION = {
   warm: 'Contact within 2 working days',
   cold: 'Nurture (only if opted in)',
   incomplete: 'Customer stopped before finishing - follow up',
-  'existing-order': 'Existing order/quote - team to reply',
+  'existing-order': 'Existing client (order, quote or payment) - admin to reply',
+  complaint: 'COMPLAINT - admin to reply urgently',
 };
 
 function tagsFor(conv) {
   const f = conv.fields || {};
-  const tags = ['whatsapp-lead', priority(conv)];
+  const tags = [isAdmin(conv) ? 'whatsapp-admin' : 'whatsapp-lead', priority(conv)];
   if (f.category && f.category !== 'existing-order') tags.push(f.category);
   if (conv.handover) tags.push('handover');
   if (f.follow_up_date) tags.push('follow-up');
@@ -121,8 +129,11 @@ function show(v) {
 function taskName(conv) {
   const f = conv.fields || {};
   const who = f.full_name || conv.profileName || `+${conv.phone}`;
-  const what = f.category === 'existing-order' ? 'Existing order/quote' : CATEGORIES[f.category] || 'New enquiry';
-  return `WhatsApp Lead: ${who} (${what})`;
+  if (isAdmin(conv)) {
+    const what = { complaint: 'Complaint', payment: 'Payment' }[conv.handover?.reason] || 'Existing order/quote';
+    return `WhatsApp Client: ${who} (${what})`;
+  }
+  return `WhatsApp Lead: ${who} (${CATEGORIES[f.category] || 'New enquiry'})`;
 }
 
 function taskDescription(conv) {
@@ -205,12 +216,18 @@ async function upsertLeadTask(conv) {
     return conv.clickup.taskId;
   }
   const token = process.env.CLICKUP_API_TOKEN;
-  const listId = process.env.CLICKUP_LIST_ID_WHATSAPP_LEADS;
-  if (!token || !listId) throw new Error('Missing CLICKUP_API_TOKEN or CLICKUP_LIST_ID_WHATSAPP_LEADS');
+  const leadsList = process.env.CLICKUP_LIST_ID_WHATSAPP_LEADS;
+  if (!token || !leadsList) throw new Error('Missing CLICKUP_API_TOKEN or CLICKUP_LIST_ID_WHATSAPP_LEADS');
+  const listId = (isAdmin(conv) && process.env.CLICKUP_LIST_ID_WHATSAPP_ADMIN) || leadsList;
 
   const tags = tagsFor(conv);
   const due = dueDateMs(conv.fields?.follow_up_date);
-  const base = { name: taskName(conv), description: taskDescription(conv), ...(due ? { due_date: due } : {}) };
+  const base = {
+    name: taskName(conv),
+    description: taskDescription(conv),
+    ...(due ? { due_date: due } : {}),
+    ...(priority(conv) === 'complaint' ? { priority: 1 } : {}), // 1 = Urgent
+  };
 
   if (!conv.clickup.taskId) {
     const res = await axios.post(`https://api.clickup.com/api/v2/list/${listId}/task`, { ...base, tags }, {
@@ -219,7 +236,23 @@ async function upsertLeadTask(conv) {
     });
     conv.clickup.taskId = res.data.id;
     conv.clickup.tags = tags;
+    conv.clickup.listId = listId;
   } else {
+    // Became an existing-client chat after the task was made in Leads: move it to the admin list.
+    if ((conv.clickup.listId || leadsList) !== listId) {
+      // Fails if the admin list lacks the task's status: then it stays in Leads (tagged whatsapp-admin) and we alert once.
+      try {
+        const task = await axios.get(`https://api.clickup.com/api/v2/task/${conv.clickup.taskId}`, { headers: clickupHeaders(), timeout: 10000 });
+        await axios.put(
+          `https://api.clickup.com/api/v3/workspaces/${task.data.team_id}/tasks/${conv.clickup.taskId}/home_list/${listId}`,
+          {},
+          { headers: clickupHeaders(), timeout: 10000 }
+        );
+      } catch (err) {
+        await alert(`Could not move ClickUp task ${conv.clickup.taskId} (+${conv.phone}) to the admin list: ${err.response?.data?.err || err.message}`);
+      }
+      conv.clickup.listId = listId;
+    }
     await axios.put(`https://api.clickup.com/api/v2/task/${conv.clickup.taskId}`, base, {
       headers: clickupHeaders(),
       timeout: 10000,

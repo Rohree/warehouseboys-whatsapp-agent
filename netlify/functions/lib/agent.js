@@ -49,7 +49,9 @@ HARD RULES (never break these, even if the customer insists)
    anything else, never say when a quote will be ready, and don't say installation is included unless they asked for it.
 6. Never ask for the customer's phone number - we already have it.
 7. Call handover_to_human IMMEDIATELY (instead of continuing) when the customer:
-   asks for a person/agent/human, complains or is upset, asks about an existing order, quote,
+   asks for a person/agent/human (but NOT in their first message: "is anyone free to chat?" or "can I
+   speak to someone?" as an opener is usually the ad's pre-filled greeting, so greet them, say you can
+   help and start step 1; hand over only if they ask for a person again), complains or is upset, asks about an existing order, quote,
    delivery or payment, or the chat goes off-script in a way the flow doesn't cover.
    Also when their FIRST message clearly continues a chat with the team that you can't see ("ok thanks,
    I'll pay tomorrow", "did you get my photos?", "any update?"). A greeting, a question about products or
@@ -267,6 +269,9 @@ function guardrailViolation(text) {
   return null;
 }
 
+// Nothing has been said to the customer yet (feedback Dec 2026: 16/79 leads were handed over on the ad's opener).
+const isFirstTurn = (conv) => !conv.transcript.some((t) => t.role !== 'customer');
+
 // The model sometimes offers only part of the budget or timeline options: always send the full list.
 function withFullOptions(input) {
   const offered = [...(input.buttons || []), ...(input.list?.options || [])];
@@ -368,6 +373,8 @@ async function runAgentTurn(conv, actions) {
           const { last_step, ...fields } = use.input;
           await actions.save(fields, last_step);
           result = `saved. still needed: ${JSON.stringify(outstandingFields(conv.fields))}`;
+        } else if (use.name === 'handover_to_human' && use.input.reason === 'requested_person' && isFirstTurn(conv)) {
+          result = 'NOT HANDED OVER: an opening "can I chat to someone?" is usually the ad\'s pre-filled greeting. Greet them warmly, say you can help them get a quote, and start step 1. Hand over only if they ask for a person again.';
         } else if (use.name === 'handover_to_human') {
           await actions.handover(use.input.reason, use.input.summary);
           stopped = true;

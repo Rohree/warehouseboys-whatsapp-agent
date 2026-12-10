@@ -139,6 +139,36 @@ assert.ok(guardrailViolation('About 12k rand, or ZAR 12000.'));
   await recordInbound(phone3, { ...msg('o1', 'thanks, looks good'), from: phone3 });
   assert.equal((await processConversation(phone3)).skipped, 'human mode');
 
+  // Ad opener "is anyone free to chat?": first-turn person request is refused, agent starts the flow instead.
+  const phone4 = '27820000003';
+  script = [
+    { stop_reason: 'tool_use', content: [tool('handover_to_human', { reason: 'requested_person', summary: 'Wants to chat.' }, 'a1')] },
+    { stop_reason: 'tool_use', content: [tool('send_reply', { text: 'Hi! Happy to help. What are you interested in?' }, 'a2')] },
+    { stop_reason: 'end_turn', content: [] },
+    { stop_reason: 'tool_use', content: [tool('handover_to_human', { reason: 'requested_person', summary: 'Asked again.' }, 'a3')] },
+  ];
+  await recordInbound(phone4, { ...msg('p1', 'is anyone free to chat?'), from: phone4 });
+  await processConversation(phone4);
+  conv = await store.getConversation(phone4);
+  assert.equal(conv.mode, 'agent', 'opener does not hand over');
+  await recordInbound(phone4, { ...msg('p2', 'I want a real person please'), from: phone4 });
+  await processConversation(phone4);
+  conv = await store.getConversation(phone4);
+  assert.equal(conv.mode, 'human', 'second ask hands over');
+  assert.ok(conv.clickup.tags.includes('whatsapp-lead'));
+
+  // Existing clients go to the admin list; complaints are urgent.
+  const phone5 = '27820000004';
+  script = [{ stop_reason: 'tool_use', content: [tool('handover_to_human', { reason: 'complaint', summary: 'Gate install is crooked.' }, 'b1')] }];
+  await recordInbound(phone5, { ...msg('q1', 'the gate you installed is crooked'), from: phone5 });
+  await processConversation(phone5);
+  conv = await store.getConversation(phone5);
+  assert.equal(conv.mode, 'human', 'complaints still hand over on the first message');
+  assert.equal(priority(conv), 'complaint');
+  assert.ok(conv.clickup.tags.includes('whatsapp-admin') && !conv.clickup.tags.includes('whatsapp-lead'));
+  assert.equal(priority({ fields: {}, handover: { reason: 'payment' } }), 'existing-order');
+  assert.equal(priority({ fields: { category: 'gate' }, handover: { reason: 'requested_person' } }), 'incomplete');
+
   console.log('\nAll logic checks passed.');
 })().catch((err) => {
   console.error(err);
