@@ -4,3 +4,8 @@ node_modules/
 .admin/
 .netlify/
 .claude/
+
+# client documents - repo is public
+*.pdf
+!public/design-templates.pdf
+dist/

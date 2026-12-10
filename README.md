@@ -1,84 +1,89 @@
 # Warehouse Boys WhatsApp Agent
 
-Runs the WhatsApp lead-qualification conversation directly against WhatsApp's Cloud API and
-logs the result as a ClickUp task. Built to bypass Meta Business Agent, which requires a
-Tech Provider access-verification review that was still pending as of Sep 2026 — see
-"Meta Business Agent (parked)" below if that ever clears.
+An AI agent (Claude) that chats with customers on the Warehouse Boys WhatsApp number, follows
+Warehouse Boys' own two-lane quoting flow conversationally, and keeps a ClickUp task up to date for
+every conversation. Replaces the earlier fixed 7-step button flow.
+
+**Before go-live, read [`docs/META-APPROVALS.md`](docs/META-APPROVALS.md)** - Meta setup, what needs
+approval and what doesn't, and the WhatsApp Business app (Coexistence) decision.
 
 ## How it fits together
 
-1. A customer messages the Warehouse Boys WhatsApp number. Meta's Cloud API delivers the
-   message to `netlify/functions/whatsapp-webhook.js` via webhook.
-2. That function walks the customer through a fixed qualifying-question script (see below),
-   one WhatsApp interactive list/button message at a time, tracking progress per phone number
-   in Netlify Blobs (`netlify/functions/lib/conversation-store.js`).
-3. Once all questions are answered, it creates a task in the `CLICKUP_LIST_ID_WHATSAPP_LEADS`
-   list via `netlify/functions/lib/lead.js` (shared ClickUp task-creation logic, tagged
-   `hot` / `warm` / `cold` based on timeline) and sends a confirmation reply.
-4. Outgoing WhatsApp messages (text, buttons, lists) go through
-   `netlify/functions/lib/whatsapp.js`, a thin wrapper around the Graph API `/messages`
-   endpoint.
-
-This mirrors the pattern already used in `wb-website-v2/netlify/functions/clickUpCustom.js`
-for the website's other lead forms.
-
-## Qualifying question script
-
-1. "Hi! Thanks for reaching out to Warehouse Boys 👋 What are you looking for?"
-   — Custom Signage / Gates / Architectural Features / Shop Product / Site Visit (Callout) / Other
-2. "Tell us briefly what you have in mind" (size, material, design idea)
-3. "Where are you located?" (city/suburb)
-4. "When do you need this by?" — ASAP / Within a month / 1-3 months / Just exploring
-5. "Do you have a budget range in mind?"
-6. "What's your name?"
-7. "Can we send you offers and updates?" — Yes/No
-
-Defined in `STEPS` in `whatsapp-webhook.js` — edit that array to change the script.
-
-## Setup
-
 ```
-npm install
-cp .env.example .env   # fill in the values below
-netlify dev             # runs on http://localhost:8889
+Customer ──WhatsApp──▶ Meta Cloud API ──webhook──▶ whatsapp-webhook.js  (fast 200, records message)
+                                                        │
+                                                        ▼
+                                        agent-worker-background.js  (waits 3.5s for message bursts)
+                                                        │
+                                   lib/agent.js  ── Claude + tools ──▶ replies / buttons / lists /
+                                                        │              catalogue / handover
+                                                        ▼
+                                   lib/lead.js ──▶ ClickUp task (created on first message, updated
+                                                   every turn, photos attached, priority tag)
+follow-ups.js (every 30 min): retries failed ClickUp syncs, answers stuck messages,
+                              sends the one drop-off reminder inside the 24h window.
 ```
 
-Required env vars (see `.env.example`):
+| File | What it does |
+|---|---|
+| `netlify/functions/whatsapp-webhook.js` | Verifies Meta's signature, de-duplicates, records messages, ad referral and coexistence echoes, triggers the worker |
+| `netlify/functions/agent-worker-background.js` | Background function: runs one agent turn per burst of customer messages |
+| `netlify/functions/follow-ups.js` | Scheduled: ClickUp retry, stuck-message safety net, 24h reminder |
+| `netlify/functions/lib/agent.js` | System prompt (Warehouse Boys' flow + hard rules), tools, code-level guardrails |
+| `netlify/functions/lib/business-context.js` | **Everything the agent may say about Warehouse Boys. Edit this to change its knowledge.** |
+| `netlify/functions/lib/lead.js` | Categories, budgets, priority rules (note 7), ClickUp create/update/tags/attachments |
+| `netlify/functions/lib/turn.js` | Conversation state machine: inbound, human mode, sync, locking |
+| `netlify/functions/lib/whatsapp.js` | Cloud API: text, buttons, lists, image, template, read + typing, media download |
 
-- `CLICKUP_API_TOKEN`, `CLICKUP_LIST_ID_WHATSAPP_LEADS` — where leads get logged.
-- `WHATSAPP_PHONE_NUMBER_ID` — the Cloud API phone number ID messages are sent from.
-- `META_SYSTEM_USER_ACCESS_TOKEN` — system user token with `whatsapp_business_messaging`
-  scope, used to call the Graph API `/messages` endpoint.
-- `META_WEBHOOK_VERIFY_TOKEN` — value Meta echoes back during the webhook verify handshake
-  (GET request with `hub.mode`/`hub.verify_token`/`hub.challenge`).
-- `META_CONNECTOR_SHARED_SECRET` — only used by `create-lead.js` (see below), not by the
-  webhook flow.
+## What the agent does (from Warehouse Boys' review notes)
 
-## Deploying + registering the webhook with Meta
+- **Flow (note 5):** greet by name → category list (Gate / Address sign / Gas cage / Steel covers /
+  Other / Existing order or quote) → contact details first (name, email, address or location pin)
+  → Lane A (standard or backlit, design, size, sign text, colour +R400, facebrick +R450, installation) or
+  Lane B (size, design, colour, optional photo, timeline, budget for covers/other only) → opt-in. It's conversational:
+  answers questions along the way, accepts answers out of order, never re-asks.
+- **Guardrails (note 2):** never quotes custom prices, lead times, discounts or payment terms.
+  Enforced twice: in the prompt, and in code (`guardrailViolation`) which blocks the message and
+  makes the model rewrite it. Hands over on: person requested, complaint, existing order/payment,
+  off-script.
+- **Human handover:** the chat goes into human mode, the customer is told, the ClickUp task gets a
+  `handover` tag + transcript comment, and an alert fires. The agent stays silent until
+  `HUMAN_RESUME_HOURS` of team inactivity. If the number is on Coexistence, any reply a team member
+  sends from the WhatsApp Business app also switches the chat to human mode.
+- **ClickUp (notes 3, 4, 7, 8):** task from the first message, tags `incomplete` / `hot` /
+  `quote-ready` / `warm` / `cold` + category (`gate`, `address-sign`, `gas-cage`, `steel-covers`,
+  `other`), photos/files attached, lane + last step, ad ID/headline, follow-up date as due date,
+  transcript posted on completion.
+- **Reliability (note 9):** failed ClickUp syncs are flagged and retried every 30 minutes; alerts go
+  to `ALERT_WEBHOOK_URL`.
 
-1. Deploy to Netlify (`netlify deploy --prod`). This site is **not** linked to GitHub for
-   auto-deploy, so pushing to GitHub alone does not ship it — always deploy explicitly.
-2. Sync env vars to the deployed site: `netlify env:import .env` (merges, use
-   `--replace-existing` to overwrite instead).
-3. In the Meta App Dashboard, under WhatsApp → Configuration → Webhook, set:
-   - **Callback URL**: `https://<your-site>.netlify.app/.netlify/functions/whatsapp-webhook`
-   - **Verify Token**: your `META_WEBHOOK_VERIFY_TOKEN` value
-   - Click **Verify and Save**, then subscribe to the **`messages`** webhook field.
-
-Test locally:
+## Test without WhatsApp
 
 ```bash
-curl -X POST http://localhost:8889/.netlify/functions/whatsapp-webhook \
-  -H "Content-Type: application/json" \
-  -d '{"entry":[{"changes":[{"value":{"messages":[{"from":"27821234567","type":"text","text":{"body":"hi"}}]}}}]}]}'
+npm install
+npm test                 # offline logic checks with a scripted fake model
+npm run simulate         # chat with the real agent in your terminal (needs ANTHROPIC_API_KEY in .env)
 ```
+
+In the simulator: `/tap Gate`, `/photo site photo`, `/pin`, `/state`, `/reset`, `/quit`.
+Nothing is sent to WhatsApp or ClickUp. Run through all of these before going live:
+address-sign lane, gate lane, "how much is a gate?", "when can you install?", "can I get a
+discount?", "I want to speak to someone", "where's my order?", dropping off halfway.
+
+## Deploy
+
+1. `cp .env.example .env` and fill it in (see comments in the file).
+2. `netlify deploy --prod` (site isn't linked to Git; always deploy explicitly).
+3. `netlify env:import .env`
+4. Meta App Dashboard → WhatsApp → Configuration → Webhook:
+   Callback `https://<site>.netlify.app/.netlify/functions/whatsapp-webhook`, verify token =
+   `META_WEBHOOK_VERIFY_TOKEN`, subscribe to `messages` (plus the Coexistence fields if applicable).
+5. Keep `TEST_MODE_ALLOWED_NUMBERS` set to your own number for the pilot; empty it to go live.
+
+Background and scheduled functions run on Netlify's credit-based plans (Free included). On a Legacy
+Starter plan, background functions need an upgrade.
 
 ## Meta Business Agent (parked)
 
-`netlify/functions/create-lead.js` and the `meta-agent/` folder (connector/tool/skill
-payloads + setup runbook) are left over from an earlier approach where Meta's own AI agent
-would run the conversation and call `create-lead.js` as a tool once a lead was qualified.
-That path is blocked on a Meta Tech Provider access-verification review with no ETA, so the
-webhook approach above is the one actually running. If the Business Agent review ever
-clears, `meta-agent/SETUP.md` still has the registration steps — otherwise these files can
-be deleted.
+`create-lead.js` and `meta-agent/` are the earlier attempt to use Meta's hosted agent, blocked on a
+Tech Provider access-verification review. Kept in case that clears; see `meta-agent/SETUP.md`.

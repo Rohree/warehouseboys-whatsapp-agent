@@ -1,5 +1,13 @@
 [build]
   functions = "netlify/functions"
+  publish = "dist"
+  command = "node scripts/inject-config.js"
+
+[functions]
+  node_bundler = "esbuild"
+
+[functions."follow-ups"]
+  schedule = "*/30 * * * *"
 
 [dev]
   port = 8889

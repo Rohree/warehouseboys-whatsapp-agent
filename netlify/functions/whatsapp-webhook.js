@@ -1,190 +1,93 @@
-const { CATEGORIES, TIMELINES, createClickUpTask } = require('./lib/lead');
-const { sendText, sendButtons, sendList } = require('./lib/whatsapp');
-const { getConversation, saveConversation, deleteConversation } = require('./lib/conversation-store');
+const crypto = require('crypto');
+const { recordInbound, recordTeamEcho } = require('./lib/turn');
+const store = require('./lib/conversation-store');
 
-function slug(s) {
-  return s.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '');
-}
+// Receives Cloud API webhooks, records them, and hands the slow work (Claude + ClickUp)
+// to the agent-worker background function so Meta always gets a fast 200.
 
-const STEPS = [
-  {
-    field: 'category',
-    type: 'list',
-    prompt: 'Hi! Thanks for reaching out to Warehouse Boys \u{1F44B} What are you looking for?',
-    buttonText: 'Choose category',
-    options: CATEGORIES.map((c) => ({ id: slug(c), title: c })),
-  },
-  {
-    field: 'project_details',
-    type: 'text',
-    prompt: 'Tell us briefly what you have in mind (size, material, design idea).',
-  },
-  {
-    field: 'location',
-    type: 'text',
-    prompt: 'Where are you located? (city/suburb)',
-  },
-  {
-    field: 'timeline',
-    type: 'list',
-    prompt: 'When do you need this by?',
-    buttonText: 'Choose timeline',
-    options: TIMELINES.map((t) => ({ id: slug(t), title: t })),
-  },
-  {
-    field: 'budget',
-    type: 'text',
-    prompt: 'Do you have a budget range in mind?',
-  },
-  {
-    field: 'customer_name',
-    type: 'text',
-    prompt: "What's your name?",
-  },
-  {
-    field: 'opt_in',
-    type: 'buttons',
-    prompt: 'Can we send you offers and updates?',
-    options: [
-      { id: 'yes', title: 'Yes' },
-      { id: 'no', title: 'No' },
-    ],
-  },
-];
-
-function sendPrompt(to, step) {
-  if (step.type === 'list') return sendList(to, step.prompt, step.buttonText, step.options);
-  if (step.type === 'buttons') return sendButtons(to, step.prompt, step.options);
-  return sendText(to, step.prompt);
-}
-
-// Returns the answer's display title, or null if the message doesn't match what this step expects.
-function extractAnswer(step, message) {
-  if (step.type === 'text') {
-    if (message.type === 'text') return message.text.body.trim();
-    return null;
-  }
-  if (step.type === 'list') {
-    if (message.type === 'interactive' && message.interactive?.type === 'list_reply') {
-      const reply = message.interactive.list_reply;
-      const match = step.options.find((o) => o.id === reply.id);
-      return match ? match.title : reply.title;
-    }
-    return null;
-  }
-  if (step.type === 'buttons') {
-    if (message.type === 'interactive' && message.interactive?.type === 'button_reply') {
-      const reply = message.interactive.button_reply;
-      const match = step.options.find((o) => o.id === reply.id);
-      return match ? match.title : reply.title;
-    }
-    return null;
-  }
-  return null;
-}
-
-async function finalizeLead(from, answers) {
-  const lead = {
-    customer_name: answers.customer_name,
-    phone: from,
-    category: answers.category,
-    project_details: answers.project_details,
-    location: answers.location,
-    timeline: answers.timeline,
-    budget: answers.budget,
-    opt_in: answers.opt_in === 'Yes',
-  };
-
-  try {
-    await createClickUpTask(lead);
-    await sendText(from, "Thanks! We've got your details and someone from Warehouse Boys will be in touch soon. \u{1F64C}");
-  } catch (err) {
-    console.error('finalizeLead: createClickUpTask failed:', err.statusCode, err.details || err.message);
-    await sendText(from, "Thanks for the info! We're processing your request and will be in touch soon.");
-  }
-}
-
-// If TEST_MODE_ALLOWED_NUMBERS is set, only those numbers get a response - everyone else is
-// silently ignored (no reply, same as if the bot didn't exist). Unset it to go live for everyone.
 function isAllowedNumber(from) {
   const allowed = (process.env.TEST_MODE_ALLOWED_NUMBERS || '')
     .split(',')
     .map((n) => n.trim())
     .filter(Boolean);
-  if (allowed.length === 0) return true;
-  return allowed.includes(from);
+  return allowed.length === 0 || allowed.includes(from);
 }
 
-async function handleMessage(message) {
-  const from = message.from;
-  const conversation = await getConversation(from);
+// Meta signs every webhook POST with the app secret (X-Hub-Signature-256).
+function validSignature(event) {
+  const secret = process.env.META_APP_SECRET;
+  if (!secret) return true; // not configured yet - accept (README says to set it)
+  const header = event.headers['x-hub-signature-256'] || event.headers['X-Hub-Signature-256'] || '';
+  const raw = event.isBase64Encoded ? Buffer.from(event.body, 'base64') : Buffer.from(event.body || '', 'utf8');
+  const expected = `sha256=${crypto.createHmac('sha256', secret).update(raw).digest('hex')}`;
+  return header.length === expected.length && crypto.timingSafeEqual(Buffer.from(header), Buffer.from(expected));
+}
 
-  if (!conversation) {
-    const firstStep = STEPS[0];
-    await sendPrompt(from, firstStep);
-    await saveConversation(from, { stepIndex: 0, answers: {} });
-    return;
-  }
-
-  const step = STEPS[conversation.stepIndex];
-  if (!step) {
-    // Stale/finished conversation state that was never cleared - start over.
-    await deleteConversation(from);
-    return;
-  }
-
-  const answer = extractAnswer(step, message);
-  if (answer === null) {
-    // Didn't answer in the expected format - re-send the same prompt.
-    await sendPrompt(from, step);
-    return;
-  }
-
-  conversation.answers[step.field] = answer;
-  conversation.stepIndex += 1;
-
-  const nextStep = STEPS[conversation.stepIndex];
-  if (!nextStep) {
-    await finalizeLead(from, conversation.answers);
-    await deleteConversation(from);
-    return;
-  }
-
-  await sendPrompt(from, nextStep);
-  await saveConversation(from, conversation);
+async function triggerWorker(phone, seq) {
+  const base = process.env.URL || 'http://localhost:8889';
+  const res = await fetch(`${base}/.netlify/functions/agent-worker-background`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-internal-secret': process.env.INTERNAL_WORKER_SECRET || '' },
+    body: JSON.stringify({ phone, seq }),
+  });
+  if (!res.ok && res.status !== 202) console.error('worker trigger failed:', res.status, await res.text());
 }
 
 exports.handler = async (event) => {
   if (event.httpMethod === 'GET') {
     const params = event.queryStringParameters || {};
-    if (params['hub.mode'] === 'subscribe' && params['hub.verify_token'] === process.env.META_WEBHOOK_VERIFY_TOKEN) {
+    const token = process.env.META_WEBHOOK_VERIFY_TOKEN;
+    if (token && params['hub.mode'] === 'subscribe' && params['hub.verify_token'] === token) {
       return { statusCode: 200, body: params['hub.challenge'] || '' };
     }
     return { statusCode: 403, body: 'Verification failed' };
   }
-
-  if (event.httpMethod !== 'POST') {
-    return { statusCode: 405, body: 'Method Not Allowed' };
-  }
+  if (event.httpMethod !== 'POST') return { statusCode: 405, body: 'Method Not Allowed' };
+  if (!validSignature(event)) return { statusCode: 401, body: 'Bad signature' };
+  store.connect(event);
 
   let payload;
   try {
-    payload = JSON.parse(event.body);
+    payload = JSON.parse(event.isBase64Encoded ? Buffer.from(event.body, 'base64').toString('utf8') : event.body);
   } catch (err) {
     return { statusCode: 400, body: 'Invalid JSON' };
   }
 
   try {
-    const messages = payload.entry?.[0]?.changes?.[0]?.value?.messages || [];
-    for (const message of messages) {
-      if (!isAllowedNumber(message.from)) continue;
-      await handleMessage(message);
-    }
-  } catch (err) {
-    // Log and still ack 200 - returning an error status makes Meta retry the same
-    // webhook delivery, which would just repeat whatever failed.
-    console.error('whatsapp-webhook: unhandled error processing payload:', err);
-  }
+    const triggers = new Map();
+    for (const entry of payload.entry || []) {
+      for (const change of entry.changes || []) {
+        const value = change.value || {};
 
+        if (change.field === 'messages') {
+          const names = Object.fromEntries((value.contacts || []).map((c) => [c.wa_id, c.profile?.name]));
+          for (const message of value.messages || []) {
+            if (!isAllowedNumber(message.from)) continue;
+            const { conv, duplicate } = await recordInbound(message.from, message, {
+              profileName: names[message.from],
+              referral: message.referral || null,
+            });
+            if (!duplicate) triggers.set(message.from, conv.inboundSeq);
+          }
+          for (const status of value.statuses || []) {
+            if (status.status === 'failed') console.error('delivery failed:', JSON.stringify(status.errors));
+          }
+        }
+
+        // Coexistence only: a team member replied from the WhatsApp Business app.
+        if (change.field === 'smb_message_echoes') {
+          for (const echo of value.message_echoes || []) {
+            if (isAllowedNumber(echo.to)) await recordTeamEcho(echo.to, echo);
+          }
+        }
+
+        if (change.field === 'account_update') console.warn('account_update:', JSON.stringify(value));
+      }
+    }
+    await Promise.all([...triggers].map(([phone, seq]) => triggerWorker(phone, seq)));
+  } catch (err) {
+    // Still ack: a non-200 makes Meta re-deliver, which would repeat whatever failed.
+    console.error('whatsapp-webhook: error processing payload:', err);
+  }
   return { statusCode: 200, body: 'EVENT_RECEIVED' };
 };
