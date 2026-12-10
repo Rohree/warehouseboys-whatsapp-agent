@@ -243,11 +243,14 @@ async function upsertLeadTask(conv) {
       // Fails if the admin list lacks the task's status: then it stays in Leads (tagged whatsapp-admin) and we alert once.
       try {
         const task = await axios.get(`https://api.clickup.com/api/v2/task/${conv.clickup.taskId}`, { headers: clickupHeaders(), timeout: 10000 });
-        await axios.put(
-          `https://api.clickup.com/api/v3/workspaces/${task.data.team_id}/tasks/${conv.clickup.taskId}/home_list/${listId}`,
-          {},
-          { headers: clickupHeaders(), timeout: 10000 }
-        );
+        // Already there (e.g. moved by hand): skip, so ClickUp doesn't reject a move to its own list.
+        if (String(task.data.list?.id) !== String(listId)) {
+          await axios.put(
+            `https://api.clickup.com/api/v3/workspaces/${task.data.team_id}/tasks/${conv.clickup.taskId}/home_list/${listId}`,
+            {},
+            { headers: clickupHeaders(), timeout: 10000 }
+          );
+        }
       } catch (err) {
         await alert(`Could not move ClickUp task ${conv.clickup.taskId} (+${conv.phone}) to the admin list: ${err.response?.data?.err || err.message}`);
       }
